@@ -118,6 +118,12 @@ type MessageInfo struct {
 	// StanzaTag is the tag of the node the message arrived in: message for normal messages, status for
 	// newsletter and group statuses, appdata for some other things.
 	StanzaTag string
+	// BizAutoResponse is the auto_response attribute of a <biz> child, which the WhatsApp
+	// Business app sets on messages it sends by itself (greeting / away messages); empty
+	// when absent. Automated is set when the stanza carries an <automated/> child. Both
+	// let a consumer tell a business's automatic message from one a person typed.
+	BizAutoResponse string
+	Automated       bool
 
 	VerifiedName   *VerifiedName
 	DeviceSentMeta *DeviceSentMeta // Metadata for direct messages sent from another one of the user's own devices.
