@@ -276,6 +276,10 @@ func (cli *Client) parseMessageInfo(node *waBinary.Node) (*types.MessageInfo, er
 		switch child.Tag {
 		case "multicast":
 			info.Multicast = true
+		case "biz":
+			info.BizAutoResponse = child.AttrGetter().OptionalString("auto_response")
+		case "automated":
+			info.Automated = true
 		case "verified_name":
 			info.VerifiedName, err = parseVerifiedNameContent(child)
 			if err != nil {
