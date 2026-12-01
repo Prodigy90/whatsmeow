@@ -1234,6 +1234,10 @@ func getMediaTypeFromMessage(msg *waE2E.Message) string {
 		return getMediaTypeFromMessage(msg.GroupStatusMessageV2.Message)
 	case msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Title != nil:
 		return "url"
+	case msg.AlbumMessage != nil:
+		// WA Web EncMediaType.Collection (WAWebBackendJobsCommon); captured on phones 2026-12-01.
+		// Also makes getTypeFromMessage report "media", which is the stanza type phones use.
+		return "collection"
 	case msg.ImageMessage != nil:
 		return "image"
 	case msg.StickerMessage != nil:
