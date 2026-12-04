@@ -963,12 +963,26 @@ func (cli *Client) handleProtocolMessage(ctx context.Context, info *types.Messag
 	}
 
 	if protoMsg.GetHistorySyncNotification() != nil {
-		if !cli.ManualHistorySyncDownload {
+		handledByApp := false
+		if !cli.ManualHistorySyncDownload && cli.HistorySyncNotificationHandler != nil {
+			if err := cli.HistorySyncNotificationHandler(ctx, info, protoMsg.HistorySyncNotification); err != nil {
+				cli.Log.Warnf("History sync notification handler failed, falling back to in-memory download: %v", err)
+			} else {
+				handledByApp = true
+				// The handler persisted what it needs; drop the inline payload
+				// (it can be tens of MB) as soon as possible.
+				protoMsg.HistorySyncNotification = nil
+			}
+		}
+		switch {
+		case handledByApp:
+			// The app owns the chunk now; only the receipt below remains.
+		case !cli.ManualHistorySyncDownload:
 			cli.historySyncNotifications <- protoMsg.HistorySyncNotification
 			if cli.historySyncHandlerStarted.CompareAndSwap(false, true) {
 				go cli.handleHistorySyncNotificationLoop()
 			}
-		} else {
+		default:
 			// Release the decoded notification (InitialHistBootstrapInlinePayload
 			// can be 50-100MB+) and force a GC cycle. Without this, the blob
 			// stays reachable through the caller's `msg` until the next natural

@@ -127,6 +127,9 @@ type Client struct {
 	historySyncHandlerStarted       atomic.Bool
 	ManualHistorySyncDownload       bool
 	DisableManualHistorySyncReceipt bool
+	// HistorySyncNotificationHandler takes over history sync chunks so the
+	// caller can stream them instead of decoding them in memory. See its type.
+	HistorySyncNotificationHandler HistorySyncNotificationHandler
 
 	uploadPreKeysLock sync.Mutex
 	lastPreKeyUpload  time.Time
