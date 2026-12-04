@@ -39,6 +39,19 @@ type HistorySyncNotificationHandler func(ctx context.Context, info *types.Messag
 // corrupt length prefix fails cleanly instead of allocating gigabytes.
 const maxHistoryFieldBytes = 256 << 20
 
+// largeConversationBytes is the encoded size above which a conversation is not
+// unmarshalled whole: a decoded conversation takes several times its wire size,
+// so one very long chat could exceed a small worker's memory on its own.
+const largeConversationBytes = 4 << 20
+
+// largeConversationKeptMessages is how many leading messages a large
+// conversation keeps when it is handed to the callback. The rest are decoded a
+// batch at a time only to store their message secrets.
+const largeConversationKeptMessages = 50
+
+// largeConversationBatch is how many trailing messages are decoded at once.
+const largeConversationBatch = 200
+
 // historyLIDFlushAt is how many conversation-derived LID mappings are collected
 // before they are written in one batch.
 const historyLIDFlushAt = 500
@@ -75,6 +88,10 @@ func (cli *Client) DeleteHistorySyncMedia(ctx context.Context, notif *waE2E.Hist
 // built-in DownloadHistorySync does (NCT salt, LID mappings, push names, message
 // secrets, global settings, companion nonce), synchronously.
 //
+// A conversation larger than largeConversationBytes is handed over with only its
+// first largeConversationKeptMessages messages; the message secrets of the rest
+// are still stored.
+//
 // The returned HistorySync carries every top-level field except Conversations.
 // onConversation may be nil. If it returns an error, streaming stops and that
 // error is returned (storage already done for earlier conversations stays done).
@@ -100,7 +117,10 @@ func (cli *Client) StreamHistorySync(
 		lidPairs = lidPairs[:0]
 	}
 
-	skeleton, err := walkHistorySync(bufio.NewReaderSize(zr, 64<<10), func(conv *waHistorySync.Conversation) error {
+	storeTrailing := func(batch *waHistorySync.Conversation) {
+		cli.storeHistoricalMessageSecrets(ctx, []*waHistorySync.Conversation{batch})
+	}
+	skeleton, err := walkHistorySync(bufio.NewReaderSize(zr, 64<<10), storeTrailing, func(conv *waHistorySync.Conversation) error {
 		pairs, _, _, _ := historyLIDMappings(&waHistorySync.HistorySync{Conversations: []*waHistorySync.Conversation{conv}})
 		lidPairs = append(lidPairs, pairs...)
 		if len(lidPairs) >= historyLIDFlushAt {
@@ -143,7 +163,11 @@ const historyConversationsField protowire.Number = 2
 // onConv; every other field is re-encoded into a small buffer that becomes the
 // returned skeleton. Exported behaviour lives in StreamHistorySync; this is split
 // out so it can be tested without a Client.
-func walkHistorySync(r *bufio.Reader, onConv func(*waHistorySync.Conversation) error) (*waHistorySync.HistorySync, error) {
+func walkHistorySync(
+	r *bufio.Reader,
+	onTrailing func(batch *waHistorySync.Conversation),
+	onConv func(*waHistorySync.Conversation) error,
+) (*waHistorySync.HistorySync, error) {
 	var skeleton []byte
 	var buf []byte
 	for {
@@ -193,8 +217,13 @@ func walkHistorySync(r *bufio.Reader, onConv func(*waHistorySync.Conversation) e
 			}
 			if num == historyConversationsField {
 				conv := &waHistorySync.Conversation{}
-				// proto.Unmarshal copies bytes fields, so buf can be reused.
-				if err := proto.Unmarshal(buf, conv); err != nil {
+				if length > largeConversationBytes {
+					conv, err = decodeLargeConversation(buf, onTrailing)
+					if err != nil {
+						return nil, err
+					}
+				} else if err := proto.Unmarshal(buf, conv); err != nil {
+					// proto.Unmarshal copies bytes fields, so buf can be reused.
 					return nil, fmt.Errorf("failed to unmarshal conversation: %w", err)
 				}
 				if err := onConv(conv); err != nil {
@@ -218,4 +247,93 @@ func walkHistorySync(r *bufio.Reader, onConv func(*waHistorySync.Conversation) e
 		return nil, fmt.Errorf("failed to unmarshal history sync skeleton: %w", err)
 	}
 	return hs, nil
+}
+
+// conversationMessagesField is Conversation.messages (WAWebProtobufsHistorySync.proto).
+const conversationMessagesField protowire.Number = 2
+
+// decodeLargeConversation decodes a conversation without materialising all of
+// its messages. Pass one builds the conversation from every field except the
+// messages beyond the first largeConversationKeptMessages. Pass two decodes
+// those trailing messages a batch at a time and hands each batch (with the
+// conversation's ID) to onTrailing. Peak memory is the encoded conversation plus
+// one batch, instead of the whole decoded tree.
+func decodeLargeConversation(b []byte, onTrailing func(*waHistorySync.Conversation)) (*waHistorySync.Conversation, error) {
+	var head []byte
+	kept := 0
+	if err := eachField(b, func(num protowire.Number, field []byte, isMessage bool) error {
+		if isMessage && kept >= largeConversationKeptMessages {
+			return nil
+		}
+		if isMessage {
+			kept++
+		}
+		head = append(head, field...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	conv := &waHistorySync.Conversation{}
+	if err := proto.Unmarshal(head, conv); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal large conversation: %w", err)
+	}
+	head = nil
+	if onTrailing == nil {
+		return conv, nil
+	}
+
+	seen := 0
+	batch := &waHistorySync.Conversation{ID: conv.ID, Messages: make([]*waHistorySync.HistorySyncMsg, 0, largeConversationBatch)}
+	flush := func() {
+		if len(batch.Messages) > 0 {
+			onTrailing(batch)
+			batch.Messages = batch.Messages[:0]
+		}
+	}
+	err := eachField(b, func(num protowire.Number, field []byte, isMessage bool) error {
+		if !isMessage {
+			return nil
+		}
+		seen++
+		if seen <= largeConversationKeptMessages {
+			return nil
+		}
+		_, _, n := protowire.ConsumeTag(field)
+		value, _ := protowire.ConsumeBytes(field[n:])
+		msg := &waHistorySync.HistorySyncMsg{}
+		if err := proto.Unmarshal(value, msg); err != nil {
+			return fmt.Errorf("failed to unmarshal message %d of large conversation: %w", seen, err)
+		}
+		batch.Messages = append(batch.Messages, msg)
+		if len(batch.Messages) >= largeConversationBatch {
+			flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return conv, nil
+}
+
+// eachField calls fn with each top-level field of an encoded message, as its
+// raw bytes (tag included). isMessage marks Conversation.messages entries.
+func eachField(b []byte, fn func(num protowire.Number, field []byte, isMessage bool) error) error {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return fmt.Errorf("bad tag in large conversation: %w", protowire.ParseError(n))
+		}
+		m := protowire.ConsumeFieldValue(num, typ, b[n:])
+		if m < 0 {
+			return fmt.Errorf("bad field %d in large conversation: %w", num, protowire.ParseError(m))
+		}
+		isMessage := num == conversationMessagesField && typ == protowire.BytesType
+		if err := fn(num, b[:n+m], isMessage); err != nil {
+			return err
+		}
+		b = b[n+m:]
+	}
+	return nil
 }

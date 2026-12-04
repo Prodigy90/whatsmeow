@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 )
@@ -54,7 +55,7 @@ func TestWalkHistorySyncMatchesFullUnmarshal(t *testing.T) {
 	}
 
 	var got []*waHistorySync.Conversation
-	skeleton, err := walkHistorySync(bufio.NewReader(bytes.NewReader(raw)), func(c *waHistorySync.Conversation) error {
+	skeleton, err := walkHistorySync(bufio.NewReader(bytes.NewReader(raw)), nil, func(c *waHistorySync.Conversation) error {
 		got = append(got, c)
 		return nil
 	})
@@ -83,7 +84,7 @@ func TestWalkHistorySyncStopsOnCallbackError(t *testing.T) {
 	raw, _ := proto.Marshal(sampleHistorySync(5))
 	boom := errors.New("boom")
 	n := 0
-	_, err := walkHistorySync(bufio.NewReader(bytes.NewReader(raw)), func(*waHistorySync.Conversation) error {
+	_, err := walkHistorySync(bufio.NewReader(bytes.NewReader(raw)), nil, func(*waHistorySync.Conversation) error {
 		n++
 		if n == 2 {
 			return boom
@@ -97,14 +98,76 @@ func TestWalkHistorySyncStopsOnCallbackError(t *testing.T) {
 
 func TestWalkHistorySyncRejectsTruncatedAndHugeFields(t *testing.T) {
 	raw, _ := proto.Marshal(sampleHistorySync(3))
-	if _, err := walkHistorySync(bufio.NewReader(bytes.NewReader(raw[:len(raw)-5])), func(*waHistorySync.Conversation) error { return nil }); err == nil {
+	if _, err := walkHistorySync(bufio.NewReader(bytes.NewReader(raw[:len(raw)-5])), nil, func(*waHistorySync.Conversation) error { return nil }); err == nil {
 		t.Fatal("truncated input should fail")
 	}
 
 	var huge []byte
 	huge = protowire.AppendTag(huge, historyConversationsField, protowire.BytesType)
 	huge = protowire.AppendVarint(huge, maxHistoryFieldBytes+1)
-	if _, err := walkHistorySync(bufio.NewReader(bytes.NewReader(huge)), func(*waHistorySync.Conversation) error { return nil }); !errors.Is(err, ErrHistorySyncFieldTooLarge) {
+	if _, err := walkHistorySync(bufio.NewReader(bytes.NewReader(huge)), nil, func(*waHistorySync.Conversation) error { return nil }); !errors.Is(err, ErrHistorySyncFieldTooLarge) {
 		t.Fatalf("want ErrHistorySyncFieldTooLarge, got %v", err)
+	}
+}
+
+func TestWalkHistorySyncLargeConversation(t *testing.T) {
+	big := &waHistorySync.Conversation{
+		ID:     proto.String("2348000000099@s.whatsapp.net"),
+		LidJID: proto.String("999@lid"),
+		Name:   proto.String("Big chat"),
+	}
+	for i := range 60000 {
+		big.Messages = append(big.Messages, &waHistorySync.HistorySyncMsg{
+			Message: &waWeb.WebMessageInfo{
+				Key:           &waCommon.MessageKey{ID: proto.String(fmt.Sprintf("BIG%06d", i))},
+				MessageSecret: bytes.Repeat([]byte{byte(i)}, 32),
+				Message:       &waE2E.Message{Conversation: proto.String(fmt.Sprintf("message number %d with some text", i))},
+			},
+			MsgOrderID: proto.Uint64(uint64(i)),
+		})
+	}
+	if proto.Size(big) <= largeConversationBytes {
+		t.Fatalf("fixture is %d bytes, want > %d", proto.Size(big), largeConversationBytes)
+	}
+	hs := sampleHistorySync(3)
+	hs.Conversations = append(hs.Conversations[:1], append([]*waHistorySync.Conversation{big}, hs.Conversations[1:]...)...)
+	raw, err := proto.Marshal(hs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got []*waHistorySync.Conversation
+	var trailing []string
+	_, err = walkHistorySync(bufio.NewReader(bytes.NewReader(raw)), func(batch *waHistorySync.Conversation) {
+		if batch.GetID() != big.GetID() {
+			t.Fatalf("trailing batch for %q, want %q", batch.GetID(), big.GetID())
+		}
+		for _, m := range batch.Messages {
+			trailing = append(trailing, m.GetMessage().GetKey().GetID())
+		}
+	}, func(c *waHistorySync.Conversation) error {
+		got = append(got, c)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("got %d conversations, want 4", len(got))
+	}
+	small0, head, small1 := got[0], got[1], got[2]
+	if !proto.Equal(small0, hs.Conversations[0]) || !proto.Equal(small1, hs.Conversations[2]) {
+		t.Fatal("small conversations around the large one changed")
+	}
+	wantHead := proto.Clone(big).(*waHistorySync.Conversation)
+	wantHead.Messages = wantHead.Messages[:largeConversationKeptMessages]
+	if !proto.Equal(head, wantHead) {
+		t.Fatal("large conversation head differs from its fields plus first kept messages")
+	}
+	if len(trailing) != len(big.Messages)-largeConversationKeptMessages {
+		t.Fatalf("trailing messages = %d, want %d", len(trailing), len(big.Messages)-largeConversationKeptMessages)
+	}
+	if trailing[0] != "BIG000050" || trailing[len(trailing)-1] != "BIG059999" {
+		t.Fatalf("trailing range %s..%s", trailing[0], trailing[len(trailing)-1])
 	}
 }
