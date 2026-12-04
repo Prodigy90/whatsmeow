@@ -82,7 +82,7 @@ func TestHistorySyncMemory(t *testing.T) {
 		defer f.Close()
 		zr, _ := zlib.NewReader(f)
 		n := 0
-		if _, err := walkHistorySync(bufio.NewReaderSize(zr, 64<<10), func(*waHistorySync.Conversation) error { n++; return nil }); err != nil {
+		if _, err := walkHistorySync(bufio.NewReaderSize(zr, 64<<10), nil, func(*waHistorySync.Conversation) error { n++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		report(t, n)
