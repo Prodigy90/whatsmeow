@@ -63,8 +63,12 @@ func (cli *Client) waitResponse(reqID string) chan *waBinary.Node {
 
 func (cli *Client) cancelResponse(reqID string, ch chan *waBinary.Node) {
 	cli.responseWaitersLock.Lock()
-	close(ch)
-	delete(cli.responseWaiters, reqID)
+	// Upstream #1390 (issue #1380): receiveResponse removes the waiter before sending to it, so
+	// closing a channel that is no longer registered would make that send panic.
+	if cli.responseWaiters[reqID] == ch {
+		delete(cli.responseWaiters, reqID)
+		close(ch)
+	}
 	cli.responseWaitersLock.Unlock()
 }
 

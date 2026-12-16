@@ -323,11 +323,20 @@ func (cli *Client) handleRetryReceipt(ctx context.Context, receipt *events.Recei
 	} else if reason, recreate := cli.shouldRecreateSession(ctx, retryCount, receipt.Sender); recreate {
 		cli.Log.Debugf("Fetching prekeys for %s for handling retry receipt with no prekey bundle because %s", receipt.Sender, reason)
 		var keys map[types.JID]preKeyResp
-		keys, err = cli.fetchPreKeys(ctx, []types.JID{receipt.Sender})
+		// WhatsApp refuses prekey requests for phone-addressed devices, so ask by LID when known.
+		keyOwner := receipt.Sender
+		if keyOwner.Server == types.DefaultUserServer {
+			if lid, lidErr := cli.Store.LIDs.GetLIDForPN(ctx, keyOwner); lidErr != nil {
+				cli.Log.Warnf("Failed to get LID for %s: %v", keyOwner, lidErr)
+			} else if !lid.IsEmpty() {
+				keyOwner = lid
+			}
+		}
+		keys, err = cli.fetchPreKeys(ctx, []types.JID{keyOwner})
 		if err != nil {
 			return err
 		}
-		bundle, err = keys[receipt.Sender].bundle, keys[receipt.Sender].err
+		bundle, err = keys[keyOwner].bundle, keys[keyOwner].err
 		if err != nil {
 			return fmt.Errorf("failed to fetch prekeys: %w", err)
 		} else if bundle == nil {
@@ -484,8 +493,11 @@ func (cli *Client) delayedRequestMessageFromPhone(info *types.MessageInfo) {
 	cli.immediateRequestMessageFromPhone(ctx, info)
 }
 
+// immediateRequestMessageFromPhone asks the phone for an <unavailable> message. Upstream (494ae5d7)
+// also gates this on AutomaticMessageRerequestFromPhone. This fork doesn't: our worker leaves that
+// flag off to avoid a phone request per failed decrypt, but still wants unavailable messages back.
 func (cli *Client) immediateRequestMessageFromPhone(ctx context.Context, info *types.MessageInfo) {
-	if !cli.AutomaticMessageRerequestFromPhone || cli.MessengerConfig != nil {
+	if cli.MessengerConfig != nil {
 		return
 	}
 	_, err := cli.SendPeerMessage(ctx, cli.BuildUnavailableMessageRequest(info.Chat, info.Sender, info.ID))

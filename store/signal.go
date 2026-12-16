@@ -94,7 +94,7 @@ func (device *Device) ContainsPreKey(ctx context.Context, preKeyID uint32) (bool
 }
 
 func (device *Device) LoadSession(ctx context.Context, address *protocol.SignalAddress) (*record.Session, error) {
-	addrString := address.String()
+	addrString := SessionAddress(ctx, address.String())
 	if sess := getCachedSession(ctx, addrString); sess != nil {
 		return sess, nil
 	}
@@ -142,7 +142,7 @@ func (device *Device) GetSubDeviceSessions(ctx context.Context, name string) ([]
 }
 
 func (device *Device) StoreSession(ctx context.Context, address *protocol.SignalAddress, record *record.Session) error {
-	addrString := address.String()
+	addrString := SessionAddress(ctx, address.String())
 	if putCachedSession(ctx, addrString, record) {
 		return nil
 	}
@@ -155,7 +155,7 @@ func (device *Device) StoreSession(ctx context.Context, address *protocol.Signal
 }
 
 func (device *Device) ContainsSession(ctx context.Context, remoteAddress *protocol.SignalAddress) (bool, error) {
-	addrString := remoteAddress.String()
+	addrString := SessionAddress(ctx, remoteAddress.String())
 	hasSession, err := device.Sessions.HasSession(ctx, addrString)
 	if err != nil {
 		return false, fmt.Errorf("failed to check if store has session for %s: %w", addrString, err)

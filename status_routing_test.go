@@ -93,22 +93,20 @@ func statusStanza(from types.JID, participant types.JID, content ...waBinary.Nod
 	return &waBinary.Node{Tag: "status", Attrs: attrs, Content: content}
 }
 
-// Deliberately NOT upstream 06b1c29: a contact status arriving as <status><enc> is
-// acked and dropped, with no decrypt attempt and no event, exactly as before the
-// sync. See .scratch/whatsmeow-upstream-2026-11/01-findings.md, finding 1.
-func TestStatusStanzaFromContactIsAckedAndDropped(t *testing.T) {
+// A contact status goes through decryption. Garbage fails there, which proves it was attempted.
+func TestStatusStanzaFromContactIsDecrypted(t *testing.T) {
 	cli, log, dispatched := statusRoutingClient(t)
 	node := statusStanza(types.StatusBroadcastJID, types.NewJID("270578695069938", types.HiddenUserServer),
 		waBinary.Node{Tag: "enc", Attrs: waBinary.Attrs{"type": "msg", "v": "2"}, Content: []byte("not a real signal message")})
 	cli.nodeHandlers["status"](context.Background(), node)
-	if len(*dispatched) != 0 {
-		t.Fatalf("contact status was dispatched (%d events, first %T); it must be acked and dropped", len(*dispatched), (*dispatched)[0])
+	if !log.has("Error decrypting message 3EB0STATUSROUTING") {
+		t.Fatalf("contact status was not decrypted; warnings: %v", log.warns)
 	}
-	if !log.has("Failed to send acknowledgement for status 3EB0STATUSROUTING") {
-		t.Fatalf("contact status was not acked; warnings: %v", log.warns)
+	if len(*dispatched) != 1 {
+		t.Fatalf("dispatched %v, want one UndecryptableMessage", *dispatched)
 	}
-	if log.has("Error decrypting message") {
-		t.Fatal("contact status went through decryption")
+	if u, ok := (*dispatched)[0].(*events.UndecryptableMessage); !ok || u.Info.StanzaTag != "status" {
+		t.Fatalf("dispatched %T, want an UndecryptableMessage from <status>", (*dispatched)[0])
 	}
 }
 

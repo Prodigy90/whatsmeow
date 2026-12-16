@@ -1817,7 +1817,7 @@ func (cli *Client) encryptMessageForDevicesTimed(
 		unlockSessions()
 		unlockSessions = func() {}
 		var report PreKeyFetchReport
-		bundles = cli.fetchPreKeysForSend(ctx, retryDevices, &report)
+		bundles = cli.fetchPreKeysForSend(ctx, retryDevices, encryptionIdentities, &report)
 		report.Emptied = cli.dropRejectedDevices(ctx, report.Rejected)
 		cli.notifyPreKeyRejectedContacts(report.Emptied)
 		if preKeyOut != nil {

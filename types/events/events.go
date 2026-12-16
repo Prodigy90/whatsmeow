@@ -389,12 +389,25 @@ func (evt *FBMessage) GetArmadillo() *waArmadilloApplication.Armadillo {
 	return nil
 }
 
+// UnwrapMessage returns the innermost message of a wrapped one. It never modifies its input,
+// unlike upstream's version, which copies the outer MessageContextInfo into the inner message:
+// the send path calls this before marshaling, so that copy would go out on the wire.
 func UnwrapMessage(evt *waE2E.Message) *waE2E.Message {
-	return (&Message{RawMessage: evt}).UnwrapRaw().Message
+	wrapped := &Message{RawMessage: evt}
+	wrapped.unwrapLayers()
+	return wrapped.Message
 }
 
 // UnwrapRaw fills the Message, IsEphemeral and IsViewOnce fields based on the raw message in the RawMessage field.
 func (evt *Message) UnwrapRaw() *Message {
+	evt.unwrapLayers()
+	if evt.Message != nil && evt.RawMessage != nil && evt.Message.MessageContextInfo == nil && evt.RawMessage.MessageContextInfo != nil {
+		evt.Message.MessageContextInfo = evt.RawMessage.MessageContextInfo
+	}
+	return evt
+}
+
+func (evt *Message) unwrapLayers() {
 	evt.Message = evt.RawMessage
 	if evt.Message.GetDeviceSentMessage().GetMessage() != nil {
 		evt.Info.DeviceSentMeta = &types.DeviceSentMeta{
@@ -459,10 +472,6 @@ func (evt *Message) UnwrapRaw() *Message {
 		evt.Message = evt.Message.GetEditedMessage().GetMessage()
 		evt.IsEdit = true
 	}
-	if evt.Message != nil && evt.RawMessage != nil && evt.Message.MessageContextInfo == nil && evt.RawMessage.MessageContextInfo != nil {
-		evt.Message.MessageContextInfo = evt.RawMessage.MessageContextInfo
-	}
-	return evt
 }
 
 // Deprecated: use types.ReceiptType directly

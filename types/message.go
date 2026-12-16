@@ -89,6 +89,9 @@ type MsgMetaInfo struct {
 	TargetSender JID
 	TargetChat   JID
 
+	// SessionScope is "status" when the sender encrypted a status in a separate status session.
+	SessionScope string
+
 	DeprecatedLIDSession *bool
 
 	ThreadMessageID        MessageID
@@ -116,7 +119,7 @@ type MessageInfo struct {
 	// which arrives as a <status> stanza from the group instead of a <message>.
 	IsGroupStatus bool
 	// StanzaTag is the tag of the node the message arrived in: message for normal messages, status for
-	// newsletter and group statuses, appdata for some other things.
+	// newsletter, group and some contact statuses, appdata for some other things.
 	StanzaTag string
 	// BizAutoResponse is the auto_response attribute of a <biz> child, which the WhatsApp
 	// Business app sets on messages it sends by itself (greeting / away messages); empty

@@ -43,7 +43,7 @@ func TestFetchPreKeysForSend_OmittedDeviceIsRejected(t *testing.T) {
 	cli := &Client{Log: waLog.Noop, fetchPreKeysHook: hook}
 
 	var report PreKeyFetchReport
-	bundles := cli.fetchPreKeysForSend(context.Background(), []types.JID{live, dead}, &report)
+	bundles := cli.fetchPreKeysForSend(context.Background(), []types.JID{live, dead}, nil, &report)
 
 	if bundles[live] == nil {
 		t.Fatal("live device got no bundle")
@@ -65,7 +65,7 @@ func TestFetchPreKeysForSend_WholeRequest406(t *testing.T) {
 	cli := &Client{Log: waLog.Noop, fetchPreKeysHook: hook}
 
 	var report PreKeyFetchReport
-	cli.fetchPreKeysForSend(context.Background(), []types.JID{a, b}, &report)
+	cli.fetchPreKeysForSend(context.Background(), []types.JID{a, b}, nil, &report)
 
 	if len(report.Rejected) != 2 || report.Reasons[a] != "406 not-acceptable" {
 		t.Fatalf("rejected = %v reasons = %v, want both refused with 406", report.Rejected, report.Reasons)
@@ -82,7 +82,7 @@ func TestFetchPreKeysForSend_SingleDevice406SkipsProbe(t *testing.T) {
 	cli := &Client{Log: waLog.Noop, fetchPreKeysHook: hook}
 
 	var report PreKeyFetchReport
-	cli.fetchPreKeysForSend(context.Background(), []types.JID{dead}, &report)
+	cli.fetchPreKeysForSend(context.Background(), []types.JID{dead}, nil, &report)
 
 	if !slices.Equal(report.Rejected, []types.JID{dead}) {
 		t.Fatalf("rejected = %v, want the single device", report.Rejected)
@@ -104,7 +104,7 @@ func TestFetchPreKeysForSend_TransientErrorRejectsNothing(t *testing.T) {
 				return nil, err
 			}}
 			var report PreKeyFetchReport
-			cli.fetchPreKeysForSend(context.Background(), devs, &report)
+			cli.fetchPreKeysForSend(context.Background(), devs, nil, &report)
 			if len(report.Rejected) != 0 {
 				t.Fatalf("a %s rejected %v; only a definitive refusal may drop devices", name, report.Rejected)
 			}
@@ -185,7 +185,7 @@ func TestFetchPreKeysForSend_PoisonedBatchSparesLiveDevice(t *testing.T) {
 	}}
 
 	var report PreKeyFetchReport
-	cli.fetchPreKeysForSend(context.Background(), []types.JID{live, dead}, &report)
+	cli.fetchPreKeysForSend(context.Background(), []types.JID{live, dead}, nil, &report)
 
 	if !slices.Equal(report.Rejected, []types.JID{dead}) {
 		t.Fatalf("rejected = %v, want only the dead device", report.Rejected)
@@ -203,7 +203,7 @@ func TestFetchPreKeysForSend_OverIsolationCapIsReported(t *testing.T) {
 	cli := &Client{Log: waLog.Noop, fetchPreKeysHook: hook}
 
 	var report PreKeyFetchReport
-	cli.fetchPreKeysForSend(context.Background(), devs, &report)
+	cli.fetchPreKeysForSend(context.Background(), devs, nil, &report)
 
 	if len(report.Rejected) != 0 {
 		t.Fatalf("rejected %d devices past the isolation cap", len(report.Rejected))
@@ -213,5 +213,34 @@ func TestFetchPreKeysForSend_OverIsolationCapIsReported(t *testing.T) {
 	}
 	if len(*calls) != 1 {
 		t.Fatalf("made %d prekey requests, want 1 (no solo probes past the cap)", len(*calls))
+	}
+}
+
+// WhatsApp refuses any request naming a phone-addressed device, and fails the whole request.
+func TestFetchPreKeysForSend_AsksByLID(t *testing.T) {
+	mapped, mapped2, unmapped := pnDevice("2348031568621", 0), pnDevice("2348031568621", 25), pnDevice("2347044982391", 0)
+	lid := types.JID{User: "111111111111111", Server: types.HiddenUserServer}
+	lid2 := types.JID{User: "111111111111111", Device: 25, Server: types.HiddenUserServer}
+	identities := map[types.JID]types.JID{mapped: lid, mapped2: lid2, unmapped: unmapped}
+	cli := &Client{Log: waLog.Noop, fetchPreKeysHook: func(_ context.Context, users []types.JID) (map[types.JID]preKeyResp, error) {
+		for _, u := range users {
+			if u.Server == types.DefaultUserServer {
+				return nil, &IQError{Code: 400, Text: "bad-request"}
+			}
+		}
+		return map[types.JID]preKeyResp{lid: {bundle: &prekey.Bundle{}}}, nil // lid2 left out: refused
+	}}
+
+	var report PreKeyFetchReport
+	bundles := cli.fetchPreKeysForSend(context.Background(), []types.JID{mapped, unmapped, mapped2}, identities, &report)
+
+	if len(bundles) != 1 || bundles[mapped] == nil {
+		t.Fatalf("bundles = %v, want one, under the phone JID the send uses", bundles)
+	}
+	if !slices.Equal(report.Rejected, []types.JID{mapped2}) {
+		t.Fatalf("rejected = %v, want the phone form %s (the device-list cache key)", report.Rejected, mapped2)
+	}
+	if report.Err == nil {
+		t.Fatal("the refused phone-addressed request was not reported")
 	}
 }
