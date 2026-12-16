@@ -54,17 +54,48 @@ func (r *PreKeyFetchReport) reject(jid types.JID, reason string) {
 // what the server answered in report. Unlike fetchPreKeysNoError it tells a definitive
 // rejection apart from a transient failure, the same way the pre-warmer does: only a
 // 404/406 or a device missing from a successful reply counts as rejected.
-func (cli *Client) fetchPreKeysForSend(ctx context.Context, devices []types.JID, report *PreKeyFetchReport) map[types.JID]*prekey.Bundle {
+//
+// Keys are asked for by encryption identity (a device's LID when known): since 2026-12-07
+// WhatsApp answers 400 to any request naming a phone-addressed device, and one such device
+// fails the whole request. Devices with no known LID therefore go in a request of their own.
+// Bundles and the report use the JIDs in devices, which is how the send and the device-list
+// cache know them.
+func (cli *Client) fetchPreKeysForSend(ctx context.Context, devices []types.JID, identities map[types.JID]types.JID, report *PreKeyFetchReport) map[types.JID]*prekey.Bundle {
 	start := time.Now()
 	defer func() { report.Duration += time.Since(start) }()
 	report.Requested += len(devices)
 
+	var lids, others []types.JID
+	original := make(map[types.JID]types.JID, len(devices))
+	for _, device := range devices {
+		identity, ok := identities[device]
+		if !ok || identity.IsEmpty() {
+			identity = device
+		}
+		original[identity] = device
+		if identity.Server == types.HiddenUserServer || identity.Server == types.HostedLIDServer {
+			lids = append(lids, identity)
+		} else {
+			others = append(others, identity)
+		}
+	}
+	bundles := make(map[types.JID]*prekey.Bundle, len(devices))
+	for _, group := range [][]types.JID{lids, others} {
+		if len(group) > 0 {
+			cli.fetchPreKeyGroupForSend(ctx, group, original, bundles, report)
+		}
+	}
+	return bundles
+}
+
+// fetchPreKeyGroupForSend makes one prekey request and files the answers under the original JIDs.
+func (cli *Client) fetchPreKeyGroupForSend(ctx context.Context, devices []types.JID, original map[types.JID]types.JID, bundles map[types.JID]*prekey.Bundle, report *PreKeyFetchReport) {
 	resp, err := cli.fetchPreKeys(ctx, devices)
 	if err != nil {
 		if !isDefinitivePrekeyRejection(err) {
 			report.Err = err
 			cli.Log.Warnf("Failed to fetch prekeys for %v with no existing session: %v", devices, err)
-			return nil
+			return
 		}
 		// One refused device can fail the whole IQ, so a multi-device batch is re-probed
 		// one device at a time to name the culprit (capped at prewarmMaxIsolate).
@@ -73,26 +104,24 @@ func (cli *Client) fetchPreKeysForSend(ctx context.Context, devices []types.JID,
 			// Too many to probe one by one on this ban-sensitive path. Report it, or
 			// the send stays slow with nothing in the logs (the client logger is SILENT).
 			report.Err = fmt.Errorf("prekeys refused (%s) for a request of %d devices, more than the %d that are isolated; none dropped", reason, len(devices), prewarmMaxIsolate)
-			return nil
+			return
 		}
 		for _, dead := range cli.isolateRejectedDevices(ctx, devices, err, &PrewarmResult{}) {
-			report.reject(dead, reason)
+			report.reject(original[dead], reason)
 		}
-		return nil
+		return
 	}
-	bundles := make(map[types.JID]*prekey.Bundle, len(devices))
 	for _, jid := range devices {
 		r, ok := resp[jid]
 		switch {
 		case !ok:
-			report.reject(jid, "omitted")
+			report.reject(original[jid], "omitted")
 		case r.err != nil:
 			cli.Log.Warnf("Failed to fetch prekey for %s: %v", jid, r.err)
 		default:
-			bundles[jid] = r.bundle
+			bundles[original[jid]] = r.bundle
 		}
 	}
-	return bundles
 }
 
 func prekeyRejectionReason(err error) string {

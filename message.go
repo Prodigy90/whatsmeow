@@ -74,13 +74,9 @@ func (cli *Client) handleDecryptableMessageInfo(ctx context.Context, info *types
 	}
 }
 
-// handleUnencryptedMessage handles top-level <status> stanzas. Upstream (06b1c29) routes them
-// all through handleEncryptedMessage, which decrypts contact statuses into the normal chat
-// session. This fork deliberately keeps the older routing: group statuses are decrypted,
-// newsletter statuses are handled as plaintext, and everything else (contact statuses that
-// arrive as <status><enc>) is acked and dropped, exactly as before the sync. Whether WhatsApp
-// expects those in a separate status session (WA Web: session_scope="status") is unverified;
-// see .scratch/whatsmeow-upstream-2026-11/01-findings.md, finding 1, before changing this.
+// handleUnencryptedMessage handles top-level <status> stanzas: contact and group statuses are
+// encrypted, newsletter statuses are plaintext. Upstream (06b1c29) decrypts them all in the chat
+// session; this fork also honours session_scope="status" (see decryptDM).
 func (cli *Client) handleUnencryptedMessage(ctx context.Context, node *waBinary.Node) {
 	info, err := cli.parseMessageInfo(node)
 	if err != nil {
@@ -94,6 +90,10 @@ func (cli *Client) handleUnencryptedMessage(ctx context.Context, node *waBinary.
 		// WA Web classifies it the same way (WAWebCommsClassifyStatusStanza: from mixin
 		// "FromGroup" => isGroupStatus). Decrypt it through the normal path instead of dropping it.
 		info.IsGroupStatus = true
+		cli.handleDecryptableMessageInfo(ctx, info, node)
+		return
+	}
+	if info.Chat == types.StatusBroadcastJID {
 		cli.handleDecryptableMessageInfo(ctx, info, node)
 		return
 	}
@@ -240,6 +240,7 @@ func (cli *Client) parseMsgMetaInfo(node waBinary.Node) (metaInfo types.MsgMetaI
 	metaNode := node.GetChildByTag("meta")
 
 	ag := metaNode.AttrGetter()
+	metaInfo.SessionScope = ag.OptionalString("session_scope")
 	metaInfo.TargetID = types.MessageID(ag.OptionalString("target_id"))
 	metaInfo.TargetSender = ag.OptionalJIDOrEmpty("target_sender_jid")
 	metaInfo.TargetChat = ag.OptionalJIDOrEmpty("target_chat_jid")
@@ -375,7 +376,9 @@ func (cli *Client) decryptMessages(ctx context.Context, info *types.MessageInfo,
 			return
 		}
 		cli.backgroundIfAsyncAck(func() {
-			cli.immediateRequestMessageFromPhone(ctx, info)
+			if uType != events.UnavailableTypeViewOnce && uType != events.UnavailableTypeSenderDrop {
+				cli.immediateRequestMessageFromPhone(ctx, info)
+			}
 			cli.sendAck(ctx, node, 0)
 		})
 		return
@@ -414,7 +417,7 @@ func (cli *Client) decryptMessages(ctx context.Context, info *types.MessageInfo,
 		var ciphertextHash *[32]byte
 		var err error
 		if encType == "pkmsg" || encType == "msg" {
-			decrypted, ciphertextHash, err = cli.decryptDM(ctx, &child, senderEncryptionJID, encType == "pkmsg", info.Timestamp)
+			decrypted, ciphertextHash, err = cli.decryptDM(ctx, &child, senderEncryptionJID, encType == "pkmsg", usesStatusSession(info), info.Timestamp)
 			containsDirectMsg = true
 		} else if info.IsGroup && encType == "skmsg" {
 			decrypted, ciphertextHash, err = cli.decryptGroupMsg(ctx, &child, senderEncryptionJID, info.Chat, info.Timestamp)
@@ -459,6 +462,12 @@ func (cli *Client) decryptMessages(ctx context.Context, info *types.MessageInfo,
 		} else if errors.Is(err, signalerror.ErrOldCounter) {
 			cli.Log.Warnf("Ignoring message %s from %s: %v", info.ID, info.SourceString(), err)
 			continue
+		} else if err != nil && encType == "msmsg" && info.Chat == types.MetaAISideChatJID {
+			cli.Log.Debugf("Ignoring undecryptable message %s in Meta AI side chat: %v", info.ID, err)
+			cli.backgroundIfAsyncAck(func() {
+				cli.sendAck(ctx, node, NackMissingMessageSecret)
+			})
+			return
 		} else if err != nil {
 			cli.Log.Warnf("Error decrypting message %s from %s: %v", info.ID, info.SourceString(), err)
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrEventBufferDB) {
@@ -567,6 +576,10 @@ func (cli *Client) clearUntrustedIdentity(ctx context.Context, target types.JID)
 		return fmt.Errorf("failed to delete session: %w", err)
 	}
 	cli.Store.EvictCachedSession(ctx, addr)
+	err = cli.Store.Sessions.DeleteSession(ctx, store.SessionAddress(store.WithStatusSession(ctx), addr))
+	if err != nil {
+		return fmt.Errorf("failed to delete status session: %w", err)
+	}
 	go cli.dispatchEvent(&events.IdentityChange{JID: target, Timestamp: time.Now(), Implicit: true})
 	return nil
 }
@@ -642,7 +655,36 @@ func (sessionlessSignalStore) StoreSession(_ context.Context, _ *protocol.Signal
 	return nil
 }
 
-func (cli *Client) decryptDM(ctx context.Context, child *waBinary.Node, from types.JID, isPreKey bool, serverTS time.Time) ([]byte, *[32]byte, error) {
+// usesStatusSession reports whether a message's pairwise part belongs to the sender's status
+// session (WA Web WAWebStatusSessionGatingUtils: a status or group status whose scope is "status").
+func usesStatusSession(info *types.MessageInfo) bool {
+	return info.MsgMetaInfo.SessionScope == "status" && (info.Chat == types.StatusBroadcastJID || info.IsGroupStatus)
+}
+
+// decryptInEitherSession runs decrypt in the session the message names. If that session doesn't
+// know the sender's handshake, it tries the other one: some senders mark a status as status-scoped
+// but encrypt it in the chat session they already have with us (Baileys #3080). A message from a
+// session we don't hold fails in both without saving anything.
+func (cli *Client) decryptInEitherSession(ctx context.Context, from types.JID, statusSession bool, decrypt func(context.Context) ([]byte, error)) ([]byte, error) {
+	named, other := ctx, store.WithStatusSession(ctx)
+	if statusSession {
+		named, other = other, named
+	}
+	plaintext, err := decrypt(named)
+	if !errors.Is(err, signalerror.ErrNoOneTimeKeyFound) && !errors.Is(err, signalerror.ErrNoSessionForUser) {
+		return plaintext, err
+	}
+	plaintext, otherErr := decrypt(other)
+	if otherErr == nil {
+		cli.Log.Debugf("Decrypted message from %s in its other session (named status session: %t): %v", from, statusSession, err)
+		return plaintext, nil
+	} else if errors.Is(otherErr, signalerror.ErrOldCounter) {
+		return nil, otherErr // already decrypted there: a duplicate, not something to ask for again
+	}
+	return nil, err
+}
+
+func (cli *Client) decryptDM(ctx context.Context, child *waBinary.Node, from types.JID, isPreKey, statusSession bool, serverTS time.Time) ([]byte, *[32]byte, error) {
 	content, ok := child.Content.([]byte)
 	if !ok {
 		return nil, nil, fmt.Errorf("message content is not a byte slice")
@@ -668,14 +710,15 @@ func (cli *Client) decryptDM(ctx context.Context, child *waBinary.Node, from typ
 			return nil, nil, fmt.Errorf("failed to parse prekey message: %w", err)
 		}
 		plaintext, ciphertextHash, err = cli.bufferedDecrypt(ctx, content, serverTS, func(decryptCtx context.Context) ([]byte, error) {
-			pt, innerErr := cipher.DecryptMessage(decryptCtx, preKeyMsg)
+			decryptPreKey := func(ctx context.Context) ([]byte, error) { return cipher.DecryptMessage(ctx, preKeyMsg) }
+			pt, innerErr := cli.decryptInEitherSession(decryptCtx, from, statusSession, decryptPreKey)
 			if cli.AutoTrustIdentity && errors.Is(innerErr, signalerror.ErrUntrustedIdentity) {
 				cli.Log.Warnf("Got %v error while trying to decrypt prekey message from %s, clearing stored identity and retrying", innerErr, from)
 				if innerErr = cli.clearUntrustedIdentity(decryptCtx, from); innerErr != nil {
 					innerErr = fmt.Errorf("failed to clear untrusted identity: %w", innerErr)
 					return nil, innerErr
 				}
-				pt, innerErr = cipher.DecryptMessage(decryptCtx, preKeyMsg)
+				pt, innerErr = cli.decryptInEitherSession(decryptCtx, from, statusSession, decryptPreKey)
 			}
 			return pt, innerErr
 		}, "prekey", from.String())
@@ -688,7 +731,9 @@ func (cli *Client) decryptDM(ctx context.Context, child *waBinary.Node, from typ
 			return nil, nil, fmt.Errorf("failed to parse normal message: %w", err)
 		}
 		plaintext, ciphertextHash, err = cli.bufferedDecrypt(ctx, content, serverTS, func(decryptCtx context.Context) ([]byte, error) {
-			return cipher.Decrypt(decryptCtx, msg)
+			return cli.decryptInEitherSession(decryptCtx, from, statusSession, func(ctx context.Context) ([]byte, error) {
+				return cipher.Decrypt(ctx, msg)
+			})
 		}, "normal", from.String())
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to decrypt normal message: %w", err)

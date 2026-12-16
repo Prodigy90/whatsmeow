@@ -52,6 +52,12 @@ func (s *memSessionStore) PutSession(_ context.Context, a string, b []byte) erro
 	s.m[a] = b
 	return nil
 }
+func (s *memSessionStore) DeleteSession(_ context.Context, a string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.m, a)
+	return nil
+}
 func (s *memSessionStore) PutManySessions(_ context.Context, m map[string][]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -74,6 +80,12 @@ func (s *memIdentityStore) PutIdentity(_ context.Context, a string, k [32]byte) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[a] = k
+	return nil
+}
+func (s *memIdentityStore) DeleteIdentity(_ context.Context, a string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.m, a)
 	return nil
 }
 func (s *memIdentityStore) PutManyIdentities(_ context.Context, m map[string][32]byte) error {
