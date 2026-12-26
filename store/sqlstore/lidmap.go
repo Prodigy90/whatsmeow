@@ -354,6 +354,8 @@ func hasRepeatedPN(mappings []store.LIDMapping) bool {
 	return false
 }
 
+var errLIDMappingLost = errors.New("another writer mapped this phone number to a different LID at the same time")
+
 // lidMappingReadBatch bounds the placeholders in one read when there's no array wrapper.
 const lidMappingReadBatch = 500
 
@@ -408,10 +410,24 @@ func (s *CachedLIDMap) unlockedDropStoredMappings(ctx context.Context, mappings 
 		if stored[lid] != pn || lidCount[lid] > 1 || pnCount[pn] > 1 {
 			return false
 		}
-		s.pnToLIDCache[pn] = lid
-		s.lidToPNCache[lid] = pn
+		s.unlockedCachePair(lid, pn)
 		return true
 	}), nil
+}
+
+// unlockedCachePair caches a pair and drops what either side was mapped to before, so a
+// number that moved can't still resolve to its old LID.
+func (s *CachedLIDMap) unlockedCachePair(lid, pn string) {
+	oldLID := s.pnToLIDCache[pn]
+	oldPN := s.lidToPNCache[lid]
+	s.pnToLIDCache[pn] = lid
+	s.lidToPNCache[lid] = pn
+	if oldPN != "" && oldPN != pn && s.pnToLIDCache[oldPN] == lid {
+		delete(s.pnToLIDCache, oldPN)
+	}
+	if oldLID != "" && oldLID != lid && s.lidToPNCache[oldLID] == pn {
+		delete(s.lidToPNCache, oldLID)
+	}
 }
 
 func (s *CachedLIDMap) unlockedPutLIDMapping(ctx context.Context, lid, pn types.JID) error {
@@ -432,16 +448,16 @@ func (s *CachedLIDMap) unlockedPutLIDMapping(ctx context.Context, lid, pn types.
 		if _, err = s.db.Exec(ctx, updateLIDMappingQuery, lid.User, pn.User); err != nil {
 			return err
 		}
+		// Another writer may have given this number to a different LID since the DELETE.
+		// Then neither statement did anything, and caching our pair would hide theirs.
+		var storedPN string
+		err = s.db.QueryRow(ctx, getPNForLIDQuery, lid.User).Scan(&storedPN)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		} else if storedPN != pn.User {
+			return errLIDMappingLost
+		}
 	}
-	oldLID := s.pnToLIDCache[pn.User]
-	oldPN := s.lidToPNCache[lid.User]
-	s.pnToLIDCache[pn.User] = lid.User
-	s.lidToPNCache[lid.User] = pn.User
-	if oldPN != "" && oldPN != pn.User && s.pnToLIDCache[oldPN] == lid.User {
-		delete(s.pnToLIDCache, oldPN)
-	}
-	if oldLID != "" && oldLID != lid.User && s.lidToPNCache[oldLID] == pn.User {
-		delete(s.lidToPNCache, oldLID)
-	}
+	s.unlockedCachePair(lid.User, pn.User)
 	return nil
 }
