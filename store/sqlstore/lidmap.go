@@ -47,11 +47,11 @@ func NewCachedLIDMap(db *dbutil.Database) *CachedLIDMap {
 
 const (
 	deleteExistingLIDMappingQuery = `DELETE FROM whatsmeow_lid_map WHERE (lid<>$1 AND pn=$2)`
-	putLIDMappingQuery            = `
-		INSERT INTO whatsmeow_lid_map (lid, pn)
-		VALUES ($1, $2)
-		ON CONFLICT (lid) DO UPDATE SET pn=excluded.pn WHERE whatsmeow_lid_map.pn<>excluded.pn
-	`
+	// No conflict target: another writer may be inserting this same pair right now, and
+	// the clash can show up on either unique column. Naming only lid turned the other
+	// case into an error that rolled the whole batch back.
+	putLIDMappingQuery     = `INSERT INTO whatsmeow_lid_map (lid, pn) VALUES ($1, $2) ON CONFLICT DO NOTHING`
+	updateLIDMappingQuery  = `UPDATE whatsmeow_lid_map SET pn=$2 WHERE lid=$1 AND pn<>$2`
 	getLIDForPNQuery       = `SELECT lid FROM whatsmeow_lid_map WHERE pn=$1`
 	getPNForLIDQuery       = `SELECT pn FROM whatsmeow_lid_map WHERE lid=$1`
 	getAllLIDMappingsQuery = `SELECT lid, pn FROM whatsmeow_lid_map`
@@ -283,6 +283,12 @@ func (s *CachedLIDMap) PutLIDMapping(ctx context.Context, lid, pn types.JID) err
 	if ok && cachedLID == lid.User {
 		return nil
 	}
+	missing, err := s.unlockedDropStoredMappings(ctx, []store.LIDMapping{{LID: lid, PN: pn}})
+	if err != nil {
+		return err
+	} else if len(missing) == 0 {
+		return nil
+	}
 	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
 		return s.unlockedPutLIDMapping(ctx, lid, pn)
 	})
@@ -309,6 +315,23 @@ func (s *CachedLIDMap) PutManyLIDMappings(ctx context.Context, mappings []store.
 	if len(mappings) == 0 {
 		return nil
 	}
+	// The cache is empty after a restart or an idle release, so most of what reaches
+	// this point is already stored. Writing it again would change nothing but still lock
+	// every row, and stores sharing this table then queue behind each other.
+	mappings, err := s.unlockedDropStoredMappings(ctx, mappings)
+	if err != nil {
+		return err
+	} else if len(mappings) == 0 {
+		return nil
+	}
+	// Every writer locks rows in the same order, so two batches with the same new pairs
+	// wait for each other instead of deadlocking. A batch that maps one PN to two LIDs
+	// keeps its order, because there the last entry has to win.
+	if !hasRepeatedPN(mappings) {
+		slices.SortStableFunc(mappings, func(a, b store.LIDMapping) int {
+			return strings.Compare(a.LID.User, b.LID.User)
+		})
+	}
 	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
 		for _, mapping := range mappings {
 			err := s.unlockedPutLIDMapping(ctx, mapping.LID, mapping.PN)
@@ -320,6 +343,77 @@ func (s *CachedLIDMap) PutManyLIDMappings(ctx context.Context, mappings []store.
 	})
 }
 
+func hasRepeatedPN(mappings []store.LIDMapping) bool {
+	seen := make(map[string]struct{}, len(mappings))
+	for _, mapping := range mappings {
+		if _, ok := seen[mapping.PN.User]; ok {
+			return true
+		}
+		seen[mapping.PN.User] = struct{}{}
+	}
+	return false
+}
+
+// lidMappingReadBatch bounds the placeholders in one read when there's no array wrapper.
+const lidMappingReadBatch = 500
+
+// unlockedDropStoredMappings returns the mappings the database doesn't already hold as
+// given, and caches the ones it does. Both columns are unique, so a row with the same
+// LID and PN proves that neither side is mapped to anything else.
+func (s *CachedLIDMap) unlockedDropStoredMappings(ctx context.Context, mappings []store.LIDMapping) ([]store.LIDMapping, error) {
+	stored := make(map[string]string, len(mappings))
+	collect := func(mapping store.LIDMapping) (bool, error) {
+		stored[mapping.LID.User] = mapping.PN.User
+		return true, nil
+	}
+	lids := make([]string, len(mappings))
+	for i, mapping := range mappings {
+		lids[i] = mapping.LID.User
+	}
+	if s.db.Dialect == dbutil.Postgres && PostgresArrayWrapper != nil {
+		err := convertLIDRow.NewRowIter(s.db.Query(
+			ctx,
+			`SELECT lid, pn FROM whatsmeow_lid_map WHERE lid = ANY($1)`,
+			PostgresArrayWrapper(lids),
+		)).Iter(collect)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read stored LID mappings: %w", err)
+		}
+	} else {
+		for chunk := range slices.Chunk(lids, lidMappingReadBatch) {
+			placeholders := make([]string, len(chunk))
+			for i := range chunk {
+				placeholders[i] = fmt.Sprintf("$%d", i+1)
+			}
+			err := convertLIDRow.NewRowIter(s.db.Query(
+				ctx,
+				fmt.Sprintf(`SELECT lid, pn FROM whatsmeow_lid_map WHERE lid IN (%s)`, strings.Join(placeholders, ",")),
+				exslices.CastToAny(chunk)...,
+			)).Iter(collect)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read stored LID mappings: %w", err)
+			}
+		}
+	}
+	// A LID or PN named twice with different partners is left to the write path whole, so
+	// that the last entry wins exactly as it did when every pair was written.
+	lidCount := make(map[string]int, len(mappings))
+	pnCount := make(map[string]int, len(mappings))
+	for _, mapping := range mappings {
+		lidCount[mapping.LID.User]++
+		pnCount[mapping.PN.User]++
+	}
+	return slices.DeleteFunc(mappings, func(mapping store.LIDMapping) bool {
+		lid, pn := mapping.LID.User, mapping.PN.User
+		if stored[lid] != pn || lidCount[lid] > 1 || pnCount[pn] > 1 {
+			return false
+		}
+		s.pnToLIDCache[pn] = lid
+		s.lidToPNCache[lid] = pn
+		return true
+	}), nil
+}
+
 func (s *CachedLIDMap) unlockedPutLIDMapping(ctx context.Context, lid, pn types.JID) error {
 	if lid.Server != types.HiddenUserServer || pn.Server != types.DefaultUserServer {
 		return fmt.Errorf("invalid PutLIDMapping call %s/%s", lid, pn)
@@ -328,9 +422,16 @@ func (s *CachedLIDMap) unlockedPutLIDMapping(ctx context.Context, lid, pn types.
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(ctx, putLIDMappingQuery, lid.User, pn.User)
+	res, err := s.db.Exec(ctx, putLIDMappingQuery, lid.User, pn.User)
 	if err != nil {
 		return err
+	}
+	if inserted, err := res.RowsAffected(); err != nil {
+		return err
+	} else if inserted == 0 {
+		if _, err = s.db.Exec(ctx, updateLIDMappingQuery, lid.User, pn.User); err != nil {
+			return err
+		}
 	}
 	oldLID := s.pnToLIDCache[pn.User]
 	oldPN := s.lidToPNCache[lid.User]
