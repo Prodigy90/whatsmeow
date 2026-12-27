@@ -11,9 +11,10 @@ import (
 // recentMsgSecrets keeps the secrets of the latest live messages in memory and writes only
 // bot chats' secrets to the database. See Container.RecentMsgSecrets.
 //
-// whatsmeow itself reads a secret in one place: decrypting a bot's reply, which arrives
+// The only read whatsmeow makes on its own is to decrypt a bot's reply, which arrives
 // moments after the message it answers. In a group with a bot that message can be from
 // anyone, so every live secret is kept for a while. Secrets from history sync are dropped.
+// The other reads are in functions the application calls, such as DecryptPollVote.
 type recentMsgSecrets struct {
 	store.MsgSecretStore
 
@@ -23,6 +24,13 @@ type recentMsgSecrets struct {
 	next    int
 	entries map[types.MessageID]recentMsgSecret
 }
+
+// The sender picks both the secret and the message ID, so anything longer than a real one
+// is not kept: a few thousand oversized ones would fill the process's memory.
+const (
+	msgSecretLength      = 32
+	maxRememberedIDBytes = 128
+)
 
 type recentMsgSecret struct {
 	sender types.JID
@@ -38,7 +46,9 @@ func newRecentMsgSecrets(inner store.MsgSecretStore, size int) *recentMsgSecrets
 }
 
 func (r *recentMsgSecrets) PutMessageSecret(ctx context.Context, chat, sender types.JID, id types.MessageID, secret []byte) error {
-	r.remember(id, recentMsgSecret{sender: sender.ToNonAD(), secret: secret})
+	if len(secret) == msgSecretLength && len(id) <= maxRememberedIDBytes {
+		r.remember(id, recentMsgSecret{sender: sender.ToNonAD(), secret: secret})
+	}
 	if chat.IsBot() {
 		return r.MsgSecretStore.PutMessageSecret(ctx, chat, sender, id, secret)
 	}

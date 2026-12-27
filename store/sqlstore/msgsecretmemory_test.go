@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"go.mau.fi/whatsmeow/store"
@@ -32,6 +33,19 @@ func (f *fakeSecretStore) GetMessageSecret(context.Context, types.JID, types.JID
 	return []byte("from db"), types.EmptyJID, nil
 }
 
+func secretOf(b byte) []byte { return bytes.Repeat([]byte{b}, 32) }
+
+// The sender chooses both, so neither may take more memory than a real one.
+func TestRecentMsgSecretsIgnoresOversized(t *testing.T) {
+	secrets := newRecentMsgSecrets(&fakeSecretStore{}, 3)
+	group, person := types.NewJID("1203", types.GroupServer), types.NewJID("234", types.DefaultUserServer)
+	_ = secrets.PutMessageSecret(context.Background(), group, person, "big-secret", make([]byte, 64<<10))
+	_ = secrets.PutMessageSecret(context.Background(), group, person, strings.Repeat("x", 64<<10), secretOf(1))
+	if len(secrets.entries) != 0 || len(secrets.order) != 0 {
+		t.Errorf("kept %d oversized entries", len(secrets.entries))
+	}
+}
+
 func TestRecentMsgSecrets(t *testing.T) {
 	ctx := context.Background()
 	inner := &fakeSecretStore{}
@@ -41,19 +55,19 @@ func TestRecentMsgSecrets(t *testing.T) {
 	bot := types.NewJID("867051314767696", types.BotServer)
 
 	for i := range 5 {
-		if err := secrets.PutMessageSecret(ctx, group, person, fmt.Sprint(i), []byte{byte(i)}); err != nil {
+		if err := secrets.PutMessageSecret(ctx, group, person, fmt.Sprint(i), secretOf(byte(i))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// A repeat must neither replace the secret nor use up a slot.
-	_ = secrets.PutMessageSecret(ctx, group, person, "4", []byte("other"))
+	_ = secrets.PutMessageSecret(ctx, group, person, "4", secretOf(99))
 	_ = secrets.PutMessageSecrets(ctx, []store.MessageSecretInsert{{Chat: group, Sender: person, ID: "history", Secret: []byte("x")}})
 	if len(inner.puts) != 0 {
 		t.Fatalf("wrote %v to the database, want nothing", inner.puts)
 	}
 	for i := 2; i < 5; i++ {
 		got, sender, err := secrets.GetMessageSecret(ctx, person, group, fmt.Sprint(i))
-		if err != nil || !bytes.Equal(got, []byte{byte(i)}) || sender != person {
+		if err != nil || !bytes.Equal(got, secretOf(byte(i))) || sender != person {
 			t.Errorf("message %d = %v from %v (%v)", i, got, sender, err)
 		}
 	}
