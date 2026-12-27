@@ -822,6 +822,18 @@ func (cli *Client) getGroupInfo(ctx context.Context, jid types.JID, lockParticip
 	return groupInfo, nil
 }
 
+// CachedGroupMembers returns the members of a group if they are already in memory. Unlike
+// GetGroupInfo it never asks the server.
+func (cli *Client) CachedGroupMembers(jid types.JID) ([]types.JID, bool) {
+	cli.groupCacheLock.Lock()
+	defer cli.groupCacheLock.Unlock()
+	data, ok := cli.groupCache[jid]
+	if !ok || data == nil {
+		return nil, false
+	}
+	return slices.Clone(data.Members), true
+}
+
 func (cli *Client) getCachedGroupData(ctx context.Context, jid types.JID) (*groupMetaCache, error) {
 	cli.groupCacheLock.Lock()
 	defer cli.groupCacheLock.Unlock()

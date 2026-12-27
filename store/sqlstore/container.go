@@ -30,6 +30,12 @@ type Container struct {
 	db     *dbutil.Database
 	log    waLog.Logger
 	LIDMap *CachedLIDMap
+
+	// RecentMsgSecrets, when above zero, keeps that many message secrets per device in
+	// memory instead of writing every message's to whatsmeow_message_secrets. Bot chats
+	// are still written. Without the rows, votes, comments, reactions and edits encrypted
+	// with an older message's secret can't be decrypted. Set it before loading devices.
+	RecentMsgSecrets int
 }
 
 var _ store.DeviceContainer = (*Container)(nil)
@@ -257,6 +263,9 @@ func (c *Container) PutDevice(ctx context.Context, device *store.Device) error {
 func (c *Container) initializeDevice(device *store.Device) {
 	innerStore := NewSQLStore(c, *device.ID)
 	device.SetAllStores(innerStore)
+	if c.RecentMsgSecrets > 0 {
+		device.MsgSecrets = newRecentMsgSecrets(innerStore, c.RecentMsgSecrets)
+	}
 	device.LIDs = c.LIDMap
 	device.Container = c
 	device.Initialized = true
